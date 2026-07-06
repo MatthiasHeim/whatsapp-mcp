@@ -1,5 +1,5 @@
+import os
 import signal
-import sys
 from typing import Any
 
 from mcp.server.fastmcp import FastMCP
@@ -368,7 +368,7 @@ def download_media(message_id: str, chat_jid: str) -> dict[str, Any]:
 
 def shutdown_handler(signum, frame):
     """Handle shutdown signals gracefully to prevent zombie processes."""
-    sys.exit(0)
+    os._exit(0)
 
 
 if __name__ == "__main__":
@@ -377,4 +377,11 @@ if __name__ == "__main__":
     signal.signal(signal.SIGTERM, shutdown_handler)
 
     # Initialize and run the server
-    mcp.run(transport="stdio")
+    try:
+        mcp.run(transport="stdio")
+    finally:
+        # Exit without interpreter finalization: anyio's daemon worker threads
+        # can still hold the stdout buffer lock when the parent closes the pipe,
+        # and Py_FinalizeEx turns that into a fatal _enter_buffered_busy abort
+        # (SIGABRT + macOS crash report). Nothing needs flushing to a dead pipe.
+        os._exit(0)
