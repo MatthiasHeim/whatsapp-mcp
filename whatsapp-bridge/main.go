@@ -27,6 +27,7 @@ import (
 	"go.mau.fi/whatsmeow"
 	waProto "go.mau.fi/whatsmeow/binary/proto"
 	"go.mau.fi/whatsmeow/proto/waCompanionReg"
+	waMmsRetry "go.mau.fi/whatsmeow/proto/waMmsRetry"
 	"go.mau.fi/whatsmeow/store"
 	"go.mau.fi/whatsmeow/store/sqlstore"
 	"go.mau.fi/whatsmeow/types"
@@ -813,6 +814,26 @@ func classifyMediaPath(mediaPath string) (whatsmeow.MediaType, string, string) {
 		return whatsmeow.MediaVideo, "video/avi", "video"
 	case "mov":
 		return whatsmeow.MediaVideo, "video/quicktime", "video"
+	case "pdf":
+		return whatsmeow.MediaDocument, "application/pdf", "document"
+	case "doc":
+		return whatsmeow.MediaDocument, "application/msword", "document"
+	case "docx":
+		return whatsmeow.MediaDocument, "application/vnd.openxmlformats-officedocument.wordprocessingml.document", "document"
+	case "xls":
+		return whatsmeow.MediaDocument, "application/vnd.ms-excel", "document"
+	case "xlsx":
+		return whatsmeow.MediaDocument, "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet", "document"
+	case "ppt":
+		return whatsmeow.MediaDocument, "application/vnd.ms-powerpoint", "document"
+	case "pptx":
+		return whatsmeow.MediaDocument, "application/vnd.openxmlformats-officedocument.presentationml.presentation", "document"
+	case "txt":
+		return whatsmeow.MediaDocument, "text/plain", "document"
+	case "csv":
+		return whatsmeow.MediaDocument, "text/csv", "document"
+	case "zip":
+		return whatsmeow.MediaDocument, "application/zip", "document"
 	default:
 		return whatsmeow.MediaDocument, "application/octet-stream", "document"
 	}
@@ -1056,7 +1077,8 @@ func sendWhatsAppMessage(client *whatsmeow.Client, messageStore *MessageStore, r
 			}
 		case whatsmeow.MediaDocument:
 			msg.DocumentMessage = &waProto.DocumentMessage{
-				Title:         proto.String(mediaPath[strings.LastIndex(mediaPath, "/")+1:]),
+				Title:         proto.String(filepath.Base(mediaPath)),
+				FileName:      proto.String(filepath.Base(mediaPath)),
 				Caption:       proto.String(message),
 				Mimetype:      proto.String(mimeType),
 				URL:           &resp.URL,
@@ -1664,6 +1686,84 @@ func downloadMedia(client *whatsmeow.Client, messageStore *MessageStore, message
 	return true, mediaType, filename, absPath, nil
 }
 
+// handleMediaRetry processes a MediaRetry notification: the sender's device has
+// re-shared fresh media info for a message whose original download failed (e.g. a
+// 403 on backfilled/offline-delivered messages). We decrypt the new directPath and
+// download the media, saving it to the store under the same filename the weekly pull
+// expects, so a subsequent pull picks it up.
+func handleMediaRetry(client *whatsmeow.Client, messageStore *MessageStore, evt *events.MediaRetry, logger waLog.Logger) {
+	chatJID := evt.ChatID.String()
+	var mediaType, filename string
+	var mediaKey, fileSHA256, fileEncSHA256 []byte
+	var fileLength uint64
+	err := messageStore.db.QueryRow(
+		"SELECT media_type, filename, media_key, file_sha256, file_enc_sha256, file_length FROM messages WHERE id = ? AND chat_jid = ?",
+		string(evt.MessageID), chatJID,
+	).Scan(&mediaType, &filename, &mediaKey, &fileSHA256, &fileEncSHA256, &fileLength)
+	if err != nil {
+		// MediaRetry events can arrive addressed by the sender's LID while the
+		// message is stored under the phone JID — fall back to an id-only lookup
+		// and adopt the stored chat JID for the save path.
+		err = messageStore.db.QueryRow(
+			"SELECT chat_jid, media_type, filename, media_key, file_sha256, file_enc_sha256, file_length FROM messages WHERE id = ?",
+			string(evt.MessageID),
+		).Scan(&chatJID, &mediaType, &filename, &mediaKey, &fileSHA256, &fileEncSHA256, &fileLength)
+		if err != nil {
+			logger.Warnf("media retry: message %s in %s not found: %v", evt.MessageID, evt.ChatID.String(), err)
+			return
+		}
+	}
+	if len(mediaKey) == 0 {
+		logger.Warnf("media retry: no media key stored for %s", evt.MessageID)
+		return
+	}
+
+	notif, err := whatsmeow.DecryptMediaRetryNotification(evt, mediaKey)
+	if err != nil {
+		logger.Warnf("media retry: decrypt failed for %s: %v", evt.MessageID, err)
+		return
+	}
+	if notif.GetResult() != waMmsRetry.MediaRetryNotification_SUCCESS {
+		logger.Warnf("media retry: not successful for %s: %s", evt.MessageID, notif.GetResult())
+		return
+	}
+
+	var waMediaType whatsmeow.MediaType
+	switch mediaType {
+	case "image":
+		waMediaType = whatsmeow.MediaImage
+	case "video":
+		waMediaType = whatsmeow.MediaVideo
+	case "audio":
+		waMediaType = whatsmeow.MediaAudio
+	case "document":
+		waMediaType = whatsmeow.MediaDocument
+	default:
+		logger.Warnf("media retry: unsupported media type %q for %s", mediaType, evt.MessageID)
+		return
+	}
+
+	data, err := client.DownloadMediaWithPath(
+		context.Background(), notif.GetDirectPath(), fileEncSHA256, fileSHA256, mediaKey, waMediaType, "", false,
+	)
+	if err != nil {
+		logger.Warnf("media retry: download failed for %s: %v", evt.MessageID, err)
+		return
+	}
+
+	chatDir := fmt.Sprintf("store/%s", strings.ReplaceAll(chatJID, ":", "_"))
+	if err := os.MkdirAll(chatDir, 0755); err != nil {
+		logger.Warnf("media retry: mkdir failed for %s: %v", evt.MessageID, err)
+		return
+	}
+	localPath := fmt.Sprintf("%s/%s", chatDir, filename)
+	if err := os.WriteFile(localPath, data, 0644); err != nil {
+		logger.Warnf("media retry: save failed for %s: %v", evt.MessageID, err)
+		return
+	}
+	fmt.Printf("✅ Media retry recovered %s (%d bytes)\n", filename, len(data))
+}
+
 // Extract direct path from a WhatsApp media URL
 func extractDirectPathFromURL(url string) string {
 	// The direct path is typically in the URL, we need to extract it
@@ -1810,6 +1910,70 @@ func startRESTServer(client *whatsmeow.Client, messageStore *MessageStore, port 
 			Filename: filename,
 			Path:     path,
 		})
+	})
+
+	// Handler for requesting a media retry (re-share) from the sender's device.
+	// Recovers media that fails to download (e.g. 403 on backfilled messages): we ask
+	// the sender to re-upload, then the events.MediaRetry handler saves the new media.
+	http.HandleFunc("/api/mediaretry", func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodPost {
+			http.Error(w, "Method not allowed", http.StatusMethodNotAllowed)
+			return
+		}
+		if !client.IsConnected() {
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(http.StatusServiceUnavailable)
+			_ = json.NewEncoder(w).Encode(DownloadMediaResponse{Success: false, Message: "WhatsApp client is not connected."})
+			return
+		}
+		var req DownloadMediaRequest
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+			http.Error(w, "Invalid request format", http.StatusBadRequest)
+			return
+		}
+		if req.MessageID == "" || req.ChatJID == "" {
+			http.Error(w, "Message ID and Chat JID are required", http.StatusBadRequest)
+			return
+		}
+
+		w.Header().Set("Content-Type", "application/json")
+		chatJID, err := types.ParseJID(req.ChatJID)
+		if err != nil {
+			w.WriteHeader(http.StatusBadRequest)
+			_ = json.NewEncoder(w).Encode(DownloadMediaResponse{Success: false, Message: fmt.Sprintf("invalid chat jid: %v", err)})
+			return
+		}
+
+		var senderUser string
+		var isFromMe bool
+		var mediaKey []byte
+		err = messageStore.db.QueryRow(
+			"SELECT sender, is_from_me, media_key FROM messages WHERE id = ? AND chat_jid = ?",
+			req.MessageID, req.ChatJID,
+		).Scan(&senderUser, &isFromMe, &mediaKey)
+		if err != nil || len(mediaKey) == 0 {
+			w.WriteHeader(http.StatusInternalServerError)
+			_ = json.NewEncoder(w).Encode(DownloadMediaResponse{Success: false, Message: fmt.Sprintf("message/media key not found: %v", err)})
+			return
+		}
+
+		info := &types.MessageInfo{
+			ID: types.MessageID(req.MessageID),
+			MessageSource: types.MessageSource{
+				Chat:     chatJID,
+				Sender:   types.NewJID(senderUser, types.DefaultUserServer),
+				IsFromMe: isFromMe,
+				IsGroup:  chatJID.Server == types.GroupServer,
+			},
+		}
+
+		fmt.Printf("🔁 Media retry request: message_id=%s chat_jid=%s\n", req.MessageID, req.ChatJID)
+		if err := client.SendMediaRetryReceipt(context.Background(), info, mediaKey); err != nil {
+			w.WriteHeader(http.StatusInternalServerError)
+			_ = json.NewEncoder(w).Encode(DownloadMediaResponse{Success: false, Message: fmt.Sprintf("failed to send media retry receipt: %v", err)})
+			return
+		}
+		_ = json.NewEncoder(w).Encode(DownloadMediaResponse{Success: true, Message: "media retry receipt sent"})
 	})
 
 	// Handler for sending typing indicator
@@ -2012,6 +2176,11 @@ func main() {
 		case *events.HistorySync:
 			// Process history sync events
 			handleHistorySync(client, messageStore, v, logger)
+
+		case *events.MediaRetry:
+			// Sender's device re-shared fresh media info after a failed download
+			// (e.g. 403 on backfilled messages) — fetch and save the media.
+			handleMediaRetry(client, messageStore, v, logger)
 
 		case *events.GroupInfo:
 			if v.Ephemeral != nil {
