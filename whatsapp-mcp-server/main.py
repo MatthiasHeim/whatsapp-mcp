@@ -355,6 +355,10 @@ def download_media(message_id: str, chat_jid: str) -> dict[str, Any]:
         message_id: The ID of the message containing the media
         chat_jid: The JID of the chat containing the message
 
+    If the CDN rejects the stored media URL (a 403, common once the original upload
+    has aged out), this automatically requests a re-upload from the sender's device
+    and waits for it, so no manual recovery step is needed.
+
     Returns:
         A dictionary containing success status, a status message, and the file path if successful
     """
@@ -363,7 +367,13 @@ def download_media(message_id: str, chat_jid: str) -> dict[str, Any]:
     if file_path:
         return {"success": True, "message": "Media downloaded successfully", "file_path": file_path}
     else:
-        return {"success": False, "message": "Failed to download media"}
+        return {
+            "success": False,
+            "message": (
+                "Failed to download media, and the media-retry fallback did not produce a file. "
+                "Check that the bridge is connected and that the sending device is online."
+            ),
+        }
 
 
 def shutdown_handler(signum, frame):

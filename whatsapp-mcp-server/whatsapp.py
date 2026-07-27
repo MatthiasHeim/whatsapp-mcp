@@ -2,6 +2,7 @@ import json
 import os
 import os.path
 import sqlite3
+import time
 from dataclasses import dataclass
 from datetime import datetime
 from typing import Any
@@ -1044,12 +1045,86 @@ def send_audio_message(recipient: str, media_path: str) -> tuple[bool, str]:
         return False, f"Unexpected error: {str(e)}"
 
 
-def download_media(message_id: str, chat_jid: str) -> str | None:
+def _expected_media_path(message_id: str, chat_jid: str) -> tuple[str, int] | None:
+    """Where the bridge saves this message's media, and how big the file should be.
+
+    The bridge writes to store/<chat_jid with ':' replaced by '_'>/<filename>, and
+    the store lives next to messages.db, so this works regardless of cwd.
+    """
+    try:
+        conn = sqlite3.connect(MESSAGES_DB_PATH)
+        cursor = conn.cursor()
+        cursor.execute(
+            "SELECT filename, file_length FROM messages WHERE id = ? AND chat_jid = ?",
+            (message_id, chat_jid),
+        )
+        row = cursor.fetchone()
+        conn.close()
+    except sqlite3.Error as e:
+        print(f"Could not look up media filename: {e}")
+        return None
+
+    if not row or not row[0]:
+        return None
+
+    filename, file_length = row[0], row[1] or 0
+    store_dir = os.path.dirname(os.path.abspath(MESSAGES_DB_PATH))
+    return os.path.join(store_dir, chat_jid.replace(":", "_"), filename), file_length
+
+
+def request_media_retry(message_id: str, chat_jid: str, timeout: float = 45.0) -> str | None:
+    """Ask the sender's device to re-upload media, then wait for the bridge to save it.
+
+    WhatsApp's CDN returns 403 for media whose original upload has aged out, which
+    makes a plain /download fail even though the message and its decryption key are
+    intact. The recovery path is a media-retry receipt: the sending device re-uploads,
+    the bridge's events.MediaRetry handler decrypts the fresh directPath and writes the
+    file to the store. This polls for that file.
+
+    Returns the local file path if the retry produced one, None otherwise.
+    """
+    expected = _expected_media_path(message_id, chat_jid)
+    if expected is None:
+        print("Media retry unavailable: no filename recorded for this message")
+        return None
+    path, file_length = expected
+
+    try:
+        response = requests.post(
+            f"{WHATSAPP_API_BASE_URL}/mediaretry",
+            json={"message_id": message_id, "chat_jid": chat_jid},
+            timeout=30,
+        )
+    except requests.RequestException as e:
+        print(f"Media retry request failed: {e}")
+        return None
+
+    if response.status_code != 200 or not response.json().get("success", False):
+        print(f"Media retry rejected: HTTP {response.status_code} - {response.text}")
+        return None
+
+    print(f"Media retry receipt sent, waiting up to {timeout:.0f}s for re-upload...")
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        # Wait for the full file: the bridge writes in one shot, but a short read
+        # would otherwise hand back a truncated image.
+        if os.path.exists(path) and (file_length == 0 or os.path.getsize(path) >= file_length):
+            print(f"Media recovered via retry: {path}")
+            return path
+        time.sleep(1.0)
+
+    print(f"Media retry timed out after {timeout:.0f}s (no file at {path})")
+    return None
+
+
+def download_media(message_id: str, chat_jid: str, allow_retry: bool = True) -> str | None:
     """Download media from a message and return the local file path.
 
     Args:
         message_id: The ID of the message containing the media
         chat_jid: The JID of the chat containing the message
+        allow_retry: On failure, ask the sender's device to re-upload (recovers the
+            CDN 403 that hits media whose original upload has aged out)
 
     Returns:
         The local file path if download was successful, None otherwise
@@ -1068,17 +1143,18 @@ def download_media(message_id: str, chat_jid: str) -> str | None:
                 return path
             else:
                 print(f"Download failed: {result.get('message', 'Unknown error')}")
-                return None
         else:
             print(f"Error: HTTP {response.status_code} - {response.text}")
-            return None
 
     except requests.RequestException as e:
         print(f"Request error: {str(e)}")
-        return None
     except json.JSONDecodeError:
         print(f"Error parsing response: {response.text}")
         return None
     except Exception as e:
         print(f"Unexpected error: {str(e)}")
         return None
+
+    if allow_retry:
+        return request_media_retry(message_id, chat_jid)
+    return None
